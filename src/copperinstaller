@@ -1,0 +1,179 @@
+#!/bin/sh
+# Full-terminal, keyboard-operated Copper setup.
+set -u
+core=${COPPERINSTALLER_CORE:-/usr/lib/copperinstaller/core}
+[ -x "$core" ] || { echo "CopperInstaller core not found: $core" >&2; exit 1; }
+if [ "$#" -gt 0 ]; then
+    case "$1" in
+        --help|-h) echo "copperinstaller [install|settings|start|save]"; exit 0 ;;
+        install|--interactive|-i) shift; [ "$#" -eq 0 ] || exit 2 ;;
+        *) exec "$core" "$@" ;;
+    esac
+fi
+[ -r /dev/tty ] && [ -w /dev/tty ] || { echo "A terminal is required." >&2; exit 1; }
+exec </dev/tty >/dev/tty
+saved=$(stty -g) || exit 1
+active=0
+leave_ui() {
+    stty "$saved" 2>/dev/null || :
+    if [ "$active" -eq 1 ]; then
+        printf '\033[?25h\033[?1049l'
+        active=0
+    fi
+}
+enter_ui() {
+    printf '\033[?1049h\033[?25l'
+    active=1
+    stty -echo -icanon min 1 time 0
+}
+cleanup() { leave_ui; }
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM HUP
+draw_header() {
+    printf '\033[H\033[2J'
+    printf '\033[1;36m  COPPER LINUX  /  Installer\033[0m\n'
+    printf '  ------------------------------------------------\n\n'
+}
+byte() {
+    dd bs=1 count=1 2>/dev/null | od -An -tu1 | tr -d ' \n'
+}
+read_key() {
+    key=$(byte)
+    case "$key" in
+        27)
+            stty min 0 time 1
+            b=$(byte)
+            c=
+            [ "$b" = 91 ] && c=$(byte)
+            stty min 1 time 0
+            case "$c" in 65) key=up ;; 66) key=down ;; *) key=escape ;; esac
+            ;;
+        10|13) key=enter ;;
+        113|81) key=quit ;;
+        32) key=space ;;
+        47) key=search ;;
+        107|75) key=up ;;
+        106|74) key=down ;;
+    esac
+}
+# Arguments are display labels. Result is a zero-based index in choice.
+menu() {
+    title=$1; shift
+    choice=0
+    count=$#
+    [ "$count" -gt 0 ] || { choice=-1; return; }
+    while :; do
+        rows=$(stty size 2>/dev/null | awk '{print $1}')
+        case "$rows" in ''|*[!0-9]*) rows=24 ;; esac
+        visible=$((rows - 8))
+        [ "$visible" -ge 3 ] || visible=3
+        first=0
+        [ "$choice" -lt "$visible" ] || first=$((choice - visible + 1))
+        draw_header
+        printf '  \033[1m%s\033[0m\n\n' "$title"
+        n=0
+        for label do
+            if [ "$n" -ge "$first" ] && [ "$n" -lt $((first + visible)) ]; then
+                if [ "$n" -eq "$choice" ]; then
+                    printf '  \033[7m > %s \033[0m\n' "$label"
+                else
+                    printf '     %s\n' "$label"
+                fi
+            fi
+            n=$((n + 1))
+        done
+        printf '\n  \033[2mArrows / j k move   Enter select   Esc back\033[0m'
+        read_key
+        case "$key" in
+            up) choice=$(((choice + count - 1) % count)) ;;
+            down) choice=$(((choice + 1) % count)) ;;
+            enter|space) return 0 ;;
+            escape|quit|'') choice=-1; return 0 ;;
+        esac
+    done
+}
+prompt_action() {
+    leave_ui
+    "$core" "$@" || echo "Action failed." >&2
+    printf '\nPress Enter to return. '
+    IFS= read -r ignored || :
+    enter_ui
+}
+read_line() {
+    leave_ui
+    printf '%s' "$1"
+    IFS= read -r answer || answer=
+    enter_ui
+}
+packages() {
+    filter=
+    while :; do
+        # The core prints one marked row per package. Keep names as separate lines.
+        leave_ui
+        catalog=$("$core" packages) || catalog=
+        enter_ui
+        names=$(printf '%s\n' "$catalog" | awk -v q="$filter" \
+            '$1 ~ /^\[/ && index(tolower($2),tolower(q)) { print $1 " " $2 }')
+        # Disable glob expansion while splitting rows below.
+        set -f
+        oldifs=$IFS
+        IFS='
+'
+        set -- $names
+        IFS=$oldifs
+        set +f
+        menu "Packages  /  filter: ${filter:-all}" "Search..." "Back" "$@"
+        case "$choice" in
+            -1|1) return ;;
+            0) read_line "Search package names: "; filter=$answer ;;
+            *)
+                index=$((choice - 2))
+                name=$(printf '%s\n' "$names" | awk -v n="$((index + 1))" 'NR==n {print $2}')
+                [ -z "$name" ] || "$core" toggle-package "$name" >/dev/null
+                ;;
+        esac
+    done
+}
+users() {
+    while :; do
+        menu "Users" "Add user" "Change password" "Toggle administrator" "Delete staged user" "Back"
+        case "$choice" in
+            0)
+                read_line "Username: "; name=$answer
+                [ -n "$name" ] && prompt_action add-user "$name"
+                ;;
+            1|2|3)
+                action=$choice
+                read_line "Staged username: "; name=$answer
+                [ -n "$name" ] || continue
+                case "$action" in
+                    1) prompt_action passwd "$name" ;;
+                    2) prompt_action admin "$name" ;;
+                    3) prompt_action delete-user "$name" ;;
+                esac
+                ;;
+            *) return ;;
+        esac
+    done
+}
+enter_ui
+while :; do
+    menu "Setup" "Users" "Keyboard layout" "Software packages" "Review settings" "Save for later" "Start setup" "Exit"
+    case "$choice" in
+        0) users ;;
+        1)
+            menu "Keyboard layout" "US" "UK" "German" "French" "Spanish" "Back"
+            case "$choice" in
+                0) layout=us ;; 1) layout=uk ;; 2) layout=de ;;
+                3) layout=fr ;; 4) layout=es ;; *) continue ;;
+            esac
+            "$core" keyboard-set "$layout" >/dev/null || :
+            ;;
+        2) packages ;;
+        3) prompt_action settings ;;
+        4) prompt_action save ;;
+        5) prompt_action start ;;
+        *) exit 0 ;;
+    esac
+done

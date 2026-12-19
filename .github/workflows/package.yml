@@ -1,0 +1,31 @@
+name: Build CopperInstaller package
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check shell syntax
+        run: |
+          sh -n src/copperinstaller
+          sh -n src/core
+          sh -n scripts/build-package.sh
+      - name: Run smoke tests
+        run: |
+          sh tests/smoke.sh
+          python3 tests/terminal.py
+      - name: Build Ingot package
+        run: sh scripts/build-package.sh
+      - name: Verify archive
+        run: |
+          tar -tzf dist/*.tar.gz
+          python3 -m json.tool dist/copperinstaller.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: copperinstaller-package
+          path: dist/*
