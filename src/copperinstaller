@@ -1,6 +1,10 @@
 #!/bin/sh
 # Full-terminal, keyboard-operated Copper setup.
 set -u
+if [ "$(id -u)" -ne 0 ]; then
+    echo "CopperInstaller must run as root. Use: sudo copperinstaller" >&2
+    exit 1
+fi
 core=${COPPERINSTALLER_CORE:-/usr/lib/copperinstaller/core}
 [ -x "$core" ] || { echo "CopperInstaller core not found: $core" >&2; exit 1; }
 if [ "$#" -gt 0 ]; then
@@ -26,7 +30,10 @@ enter_ui() {
     active=1
     stty -echo -icanon min 1 time 0
 }
-cleanup() { leave_ui; }
+cleanup() {
+    leave_ui
+    printf '\033[2J\033[H'
+}
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM HUP
@@ -101,10 +108,91 @@ prompt_action() {
     enter_ui
 }
 read_line() {
-    leave_ui
-    printf '%s' "$1"
+    form_line "$1" visible
+}
+# Keep the alternate screen open while reading a centered form field.
+form_line() {
+    form_prompt=$1
+    form_mode=$2
+    dimensions=$(stty size 2>/dev/null || echo '24 80')
+    set -- $dimensions
+    form_rows=${1:-24}; form_cols=${2:-80}
+    case "$form_rows:$form_cols" in *[!0-9:]*|:*) form_rows=24; form_cols=80 ;; esac
+    form_row=$((form_rows / 2))
+    form_col=$(((form_cols - ${#form_prompt}) / 2 + 1))
+    [ "$form_col" -ge 2 ] || form_col=2
+    printf '\033[H\033[2J\033[%s;1H' "$((form_row > 2 ? form_row - 2 : 1))"
+    printf '\033[1;36m  COPPER LINUX  /  Installer\033[0m'
+    printf '\033[%s;%sH\033[?25h' "$form_row" "$form_col"
+    printf '%s' "$form_prompt"
+    stty "$saved"
+    [ "$form_mode" != secret ] || stty -echo
+    answer=
     IFS= read -r answer || answer=
-    enter_ui
+    stty -echo -icanon min 1 time 0
+    printf '\033[?25l'
+}
+form_message() {
+    form_text=$1
+    dimensions=$(stty size 2>/dev/null || echo '24 80')
+    set -- $dimensions
+    form_rows=${1:-24}; form_cols=${2:-80}
+    case "$form_rows:$form_cols" in *[!0-9:]*|:*) form_rows=24; form_cols=80 ;; esac
+    form_row=$((form_rows / 2))
+    form_col=$(((form_cols - ${#form_text}) / 2 + 1))
+    [ "$form_col" -ge 2 ] || form_col=2
+    printf '\033[H\033[2J\033[%s;%sH%s' "$form_row" "$form_col" "$form_text"
+    printf '\033[%s;2HPress Enter to return.' "$((form_row + 2))"
+    stty "$saved"
+    IFS= read -r ignored || :
+    stty -echo -icanon min 1 time 0
+}
+stage_password() {
+    password_name=$1
+    shift
+    form_line "Password: " secret
+    password=$answer
+    form_line "Repeat password: " secret
+    if [ -z "$password" ] || [ "$password" != "$answer" ]; then
+        password=; answer=
+        form_message "Passwords must match and be nonempty."
+        return
+    fi
+    result=$(printf '%s\n%s\n' "$password" "$password" | "$core" "$@" "$password_name" 2>&1)
+    status=$?
+    password=; answer=
+    if [ "$status" -eq 0 ]; then
+        form_message "Changes staged."
+    else
+        form_message "Could not stage changes."
+    fi
+}
+add_user_form() {
+    read_line "Username: "
+    new_user=$answer
+    [ -n "$new_user" ] || return
+    menu "Administrator access?" "Standard user" "Administrator" "Cancel"
+    case "$choice" in 0|1) ;; *) return ;; esac
+    form_line "Password: " secret
+    new_password=$answer
+    form_line "Repeat password: " secret
+    if [ -z "$new_password" ] || [ "$new_password" != "$answer" ]; then
+        new_password=; answer=
+        form_message "Passwords must match and be nonempty."
+        return
+    fi
+    if [ "$choice" -eq 1 ]; then
+        result=$(printf '%s\n%s\n' "$new_password" "$new_password" | "$core" add-user "$new_user" --admin 2>&1)
+    else
+        result=$(printf '%s\n%s\n' "$new_password" "$new_password" | "$core" add-user "$new_user" 2>&1)
+    fi
+    status=$?
+    new_password=; answer=
+    if [ "$status" -eq 0 ]; then
+        form_message "User staged."
+    else
+        form_message "Could not stage user. Check the username."
+    fi
 }
 packages() {
     filter=
@@ -139,16 +227,13 @@ users() {
     while :; do
         menu "Users" "Add user" "Change password" "Toggle administrator" "Delete staged user" "Back"
         case "$choice" in
-            0)
-                read_line "Username: "; name=$answer
-                [ -n "$name" ] && prompt_action add-user "$name"
-                ;;
+            0) add_user_form ;;
             1|2|3)
                 action=$choice
                 read_line "Staged username: "; name=$answer
                 [ -n "$name" ] || continue
                 case "$action" in
-                    1) prompt_action passwd "$name" ;;
+                    1) stage_password "$name" passwd ;;
                     2) prompt_action admin "$name" ;;
                     3) prompt_action delete-user "$name" ;;
                 esac
