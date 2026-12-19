@@ -1,6 +1,7 @@
-name: Build CopperInstaller package
+name: Build and publish CopperInstaller
 on:
   push:
+    branches: [main]
   pull_request:
   workflow_dispatch:
 permissions:
@@ -10,22 +11,75 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Check shell syntax
+      - name: Check and test
         run: |
           sh -n src/copperinstaller
           sh -n src/core
           sh -n scripts/build-package.sh
-      - name: Run smoke tests
-        run: |
           sh tests/smoke.sh
           python3 tests/terminal.py
       - name: Build Ingot package
-        run: sh scripts/build-package.sh
-      - name: Verify archive
         run: |
-          tar -tzf dist/*.tar.gz
+          version=$(cat VERSION)
+          release="$GITHUB_RUN_NUMBER"
+          tag="copperinstaller-$version-$release-a$GITHUB_RUN_ATTEMPT"
+          archive="copperinstaller-$version-$release.tar.gz"
+          export PACKAGE_RELEASE="$release"
+          export PACKAGE_URL="https://github.com/12hrformat/copper-ingot-repo/releases/download/$tag/$archive"
+          sh scripts/build-package.sh
+          echo "PACKAGE_TAG=$tag" >> "$GITHUB_ENV"
+          echo "PACKAGE_ARCHIVE=$archive" >> "$GITHUB_ENV"
+      - name: Verify package
+        run: |
+          tar -tzf "dist/$PACKAGE_ARCHIVE"
           python3 -m json.tool dist/copperinstaller.json
       - uses: actions/upload-artifact@v4
         with:
           name: copperinstaller-package
           path: dist/*
+      - name: Require Ingot publishing credential
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        env:
+          INGOT_REPO_TOKEN: ${{ secrets.INGOT_REPO_TOKEN }}
+        run: |
+          if [ -z "$INGOT_REPO_TOKEN" ]; then
+            echo "Set INGOT_REPO_TOKEN to a token with contents write access to copper-ingot-repo." >&2
+            exit 1
+          fi
+      - name: Publish payload to Ingot releases
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ secrets.INGOT_REPO_TOKEN }}
+        run: |
+          gh release create "$PACKAGE_TAG" "dist/$PACKAGE_ARCHIVE" \
+            --repo 12hrformat/copper-ingot-repo --target main \
+            --title "$PACKAGE_TAG" --notes "CopperInstaller build from $GITHUB_SHA"
+      - name: Check out Ingot index
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        uses: actions/checkout@v4
+        with:
+          repository: 12hrformat/copper-ingot-repo
+          ref: main
+          path: ingot
+          token: ${{ secrets.INGOT_REPO_TOKEN }}
+      - name: Update Ingot package page and index
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        run: |
+          set -eu
+          cd ingot
+          git config user.name "copperinstaller-build[bot]"
+          git config user.email "copperinstaller-build[bot]@users.noreply.github.com"
+          for attempt in 1 2 3 4 5; do
+            git fetch origin main
+            git reset --hard origin/main
+            python3 ../scripts/update-ingot.py ../dist/copperinstaller.json .
+            python3 tools/index.py
+            python3 tools/index.py --check
+            git add iso/copper/pkg/tools/copperinstaller iso/copper/pkg/index.json
+            if git diff --cached --quiet; then exit 0; fi
+            git commit -m "Publish CopperInstaller from $GITHUB_SHA"
+            if git push origin HEAD:main; then exit 0; fi
+            sleep "$((attempt * 2))"
+          done
+          echo "Could not push Ingot index after retries." >&2
+          exit 1
