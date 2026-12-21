@@ -429,8 +429,9 @@ fetch_index() {
 }
 
 print_packages() {
+    pp_index=$(fetch_index) || { echo "copperinstaller: cannot fetch package index" >&2; return 1; }
     printf '  %-4s %-24s %s\n' CHOSEN PACKAGE CATEGORY
-    fetch_index \
+    printf '%s\n' "$pp_index" \
       | sed -n 's/.*"\([^"]*\)"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1|\2/p' \
       | sort \
       | while IFS='|' read -r pp_name pp_cat; do

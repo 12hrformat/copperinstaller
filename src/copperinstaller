@@ -67,7 +67,8 @@ read_key() {
 # Arguments are display labels. Result is a zero-based index in choice.
 menu() {
     title=$1; shift
-    choice=0
+    choice=${menu_start:-0}
+    unset menu_start
     count=$#
     [ "$count" -gt 0 ] || { choice=-1; return; }
     while :; do
@@ -195,15 +196,22 @@ add_user_form() {
     fi
 }
 packages() {
+    if [ -z "$catalog" ]; then
+        form_message "Package index unavailable. Restart to retry."
+        return
+    fi
     filter=
+    picker_cursor=0
     while :; do
-        # The core prints one marked row per package. Keep names as separate lines.
-        leave_ui
-        catalog=$("$core" packages) || catalog=
-        enter_ui
-        names=$(printf '%s\n' "$catalog" | awk -v q="$filter" \
-            '$1 ~ /^\[/ && index(tolower($2),tolower(q)) { print $1 " " $2 }')
-        # Disable glob expansion while splitting rows below.
+        # Core rows begin with a three-character checkbox, including [ ].
+        names=$(printf '%s\n' "$catalog" | awk -v q="$filter" '
+            /^  \[[ X]\]/ {
+                mark=substr($0, 3, 3)
+                rest=substr($0, 6)
+                sub(/^[[:space:]]+/, "", rest)
+                split(rest, fields, /[[:space:]]+/)
+                if (index(tolower(fields[1]), tolower(q))) print mark " " fields[1]
+            }')
         set -f
         oldifs=$IFS
         IFS='
@@ -211,18 +219,32 @@ packages() {
         set -- $names
         IFS=$oldifs
         set +f
-        menu "Packages  /  filter: ${filter:-all}" "Search..." "Back" "$@"
+        menu_start=$picker_cursor
+        menu "Software packages  /  filter: ${filter:-all}" "Search..." "Back" "$@"
+        picker_cursor=$choice
         case "$choice" in
             -1|1) return ;;
-            0) read_line "Search package names: "; filter=$answer ;;
+            0) read_line "Search package names: "; filter=$answer; picker_cursor=0 ;;
             *)
                 index=$((choice - 2))
                 name=$(printf '%s\n' "$names" | awk -v n="$((index + 1))" 'NR==n {print $2}')
-                [ -z "$name" ] || "$core" toggle-package "$name" >/dev/null
+                if [ -n "$name" ] && "$core" toggle-package "$name" >/dev/null; then
+                    catalog=$(printf '%s\n' "$catalog" | awk -v target="$name" '
+                        /^  \[[ X]\]/ {
+                            rest=substr($0, 6)
+                            sub(/^[[:space:]]+/, "", rest)
+                            split(rest, fields, /[[:space:]]+/)
+                            if (fields[1] == target) {
+                                mark=(substr($0, 3, 3) == "[X]" ? "[ ]" : "[X]")
+                                $0=substr($0, 1, 2) mark substr($0, 6)
+                            }
+                        } {print}')
+                fi
                 ;;
         esac
     done
 }
+
 users() {
     while :; do
         menu "Users" "Add user" "Change password" "Toggle administrator" "Delete staged user" "Back"
@@ -242,6 +264,8 @@ users() {
         esac
     done
 }
+# Fetch once at startup and reuse the catalog throughout this session.
+catalog=$("$core" packages) || catalog=
 enter_ui
 while :; do
     menu "Setup" "Users" "Keyboard layout" "Software packages" "Review settings" "Save for later" "Start setup" "Exit"
